@@ -1,0 +1,201 @@
+from pathlib import Path
+from typing import Any
+
+import chromadb
+from langchain_chroma import Chroma
+from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
+from langchain_text_splitters import (
+    MarkdownHeaderTextSplitter,
+    RecursiveCharacterTextSplitter,
+)
+from openai import OpenAI
+
+from config import CHROMA_DIR, EMBEDDING_MODEL, KB_DIR, LLM_API_KEY, LLM_BASE_URL
+
+COLLECTION_NAME = "enterprise_kb"
+
+
+class DashScopeEmbeddings(Embeddings):
+    """OpenAI-compatible Embeddings client tailored for DashScope text-embedding-v4.
+
+    DashScope accepts up to 10 strings per batch, so we chunk requests to <= 10.
+    """
+
+    def __init__(
+        self,
+        api_key: str = LLM_API_KEY,
+        base_url: str = LLM_BASE_URL,
+        model: str = EMBEDDING_MODEL,
+        batch_size: int = 10,
+    ) -> None:
+        self.client = OpenAI(api_key=api_key, base_url=base_url)
+        self.model = model
+        self.batch_size = batch_size
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for i in range(0, len(texts), self.batch_size):
+            batch = [t.strip() or " " for t in texts[i : i + self.batch_size]]
+            resp = self.client.embeddings.create(model=self.model, input=batch)
+            ordered = sorted(resp.data, key=lambda item: item.index)
+            vectors.extend([item.embedding for item in ordered])
+        return vectors
+
+    def embed_query(self, text: str) -> list[float]:
+        resp = self.client.embeddings.create(
+            model=self.model, input=[text.strip() or " "]
+        )
+        return resp.data[0].embedding
+
+
+_chroma_client: chromadb.PersistentClient | None = None
+_embeddings: DashScopeEmbeddings | None = None
+
+
+def _get_client() -> chromadb.PersistentClient:
+    global _chroma_client
+    if _chroma_client is None:
+        _chroma_client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+    return _chroma_client
+
+
+def _get_embeddings() -> DashScopeEmbeddings:
+    global _embeddings
+    if _embeddings is None:
+        _embeddings = DashScopeEmbeddings()
+    return _embeddings
+
+
+def get_vectorstore() -> Chroma:
+    return Chroma(
+        client=_get_client(),
+        collection_name=COLLECTION_NAME,
+        embedding_function=_get_embeddings(),
+    )
+
+
+def _extract_doc_title(md_text: str, fallback: str) -> str:
+    for line in md_text.splitlines():
+        s = line.strip()
+        if s.startswith("# "):
+            return s[2:].strip()
+    return fallback
+
+
+def _split_markdown_file(md_path: Path) -> list[Document]:
+    raw_text = md_path.read_text(encoding="utf-8")
+    doc_title = _extract_doc_title(raw_text, md_path.stem)
+
+    header_splitter = MarkdownHeaderTextSplitter(
+        headers_to_split_on=[
+            ("#", "h1"),
+            ("##", "h2"),
+            ("###", "h3"),
+        ],
+        strip_headers=False,
+    )
+    header_docs = header_splitter.split_text(raw_text)
+
+    char_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=550,
+        chunk_overlap=90,
+        separators=["\n\n", "\n", "。", "；", " ", ""],
+    )
+
+    chunks: list[Document] = []
+    for idx, doc in enumerate(header_docs):
+        section_parts = [
+            doc.metadata.get("h2", ""),
+            doc.metadata.get("h3", ""),
+        ]
+        section = " > ".join([p for p in section_parts if p]) or doc_title
+        sub_chunks = char_splitter.split_text(doc.page_content)
+        for sub_idx, text in enumerate(sub_chunks):
+            enriched = f"【文档：{doc_title} | 章节：{section}】\n{text}"
+            chunks.append(
+                Document(
+                    page_content=enriched,
+                    metadata={
+                        "source": md_path.name,
+                        "title": doc_title,
+                        "section": section,
+                        "chunk_id": f"{md_path.stem}-{idx}-{sub_idx}",
+                    },
+                )
+            )
+    return chunks
+
+
+def rebuild_index() -> dict[str, Any]:
+    """Rebuild the local Chroma vector index from all .md files in knowledge_base/."""
+    client = _get_client()
+    existing = [c.name for c in client.list_collections()]
+    if COLLECTION_NAME in existing:
+        client.delete_collection(COLLECTION_NAME)
+
+    md_files = sorted(KB_DIR.glob("*.md"))
+    all_chunks: list[Document] = []
+    file_stats: list[dict[str, Any]] = []
+
+    for md_path in md_files:
+        doc_chunks = _split_markdown_file(md_path)
+        all_chunks.extend(doc_chunks)
+        file_stats.append(
+            {
+                "filename": md_path.name,
+                "title": _extract_doc_title(
+                    md_path.read_text(encoding="utf-8"), md_path.stem
+                ),
+                "chunks": len(doc_chunks),
+            }
+        )
+
+    if all_chunks:
+        vs = get_vectorstore()
+        vs.add_documents(all_chunks)
+
+    return {
+        "doc_count": len(md_files),
+        "chunk_count": len(all_chunks),
+        "files": file_stats,
+    }
+
+
+def get_index_stats() -> dict[str, Any]:
+    client = _get_client()
+    existing = [c.name for c in client.list_collections()]
+    chunk_count = 0
+    if COLLECTION_NAME in existing:
+        chunk_count = client.get_collection(COLLECTION_NAME).count()
+    md_files = sorted(KB_DIR.glob("*.md"))
+    return {
+        "doc_count": len(md_files),
+        "chunk_count": chunk_count,
+        "chroma_path": str(CHROMA_DIR),
+    }
+
+
+def ensure_indexed() -> dict[str, Any]:
+    stats = get_index_stats()
+    if stats["chunk_count"] == 0 and stats["doc_count"] > 0:
+        return rebuild_index()
+    return stats
+
+
+def retrieve(query: str, k: int = 4) -> list[dict[str, Any]]:
+    ensure_indexed()
+    vs = get_vectorstore()
+    results = vs.similarity_search_with_relevance_scores(query, k=k)
+    items: list[dict[str, Any]] = []
+    for doc, score in results:
+        items.append(
+            {
+                "source": doc.metadata.get("source", "unknown.md"),
+                "title": doc.metadata.get("title", "知识库文档"),
+                "section": doc.metadata.get("section", ""),
+                "content": doc.page_content,
+                "score": round(float(score), 4),
+            }
+        )
+    return items

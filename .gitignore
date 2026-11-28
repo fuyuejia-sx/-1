@@ -1,0 +1,31 @@
+# Environment & Secrets (NEVER commit real API keys)
+.env
+backend/.env
+*.env.local
+
+# Python
+backend/.venv/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Local runtime data (auto-generated on startup)
+backend/data/
+*.db
+*.sqlite3
+
+# Node / React
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+yarn-error.log*
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
