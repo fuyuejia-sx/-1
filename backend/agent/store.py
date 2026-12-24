@@ -59,8 +59,38 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS users (
+                user_id TEXT PRIMARY KEY,
+                username TEXT UNIQUE NOT NULL,
+                display_name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                role_label TEXT NOT NULL,
+                department TEXT NOT NULL,
+                clearance_level INTEGER NOT NULL,
+                allowed_doc_scopes_json TEXT NOT NULL,
+                allowed_tools_json TEXT NOT NULL,
+                bound_customer_name TEXT DEFAULT '',
+                bound_customer_phone TEXT DEFAULT '',
+                bound_customer_email TEXT DEFAULT '',
+                can_manage_kb INTEGER NOT NULL DEFAULT 0,
+                description TEXT DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS rbac_audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                user_name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                action TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                detail_json TEXT DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS chat_sessions (
                 session_id TEXT PRIMARY KEY,
+                user_id TEXT DEFAULT 'user_admin',
                 title TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -78,6 +108,79 @@ def init_db() -> None:
             );
             """
         )
+
+        # Safe schema migration for existing chat_sessions table without user_id
+        session_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(chat_sessions)").fetchall()
+        }
+        if "user_id" not in session_cols:
+            conn.execute(
+                "ALTER TABLE chat_sessions ADD COLUMN user_id TEXT DEFAULT 'user_admin'"
+            )
+
+        # Seed 2 RBAC test accounts if users table is empty
+        user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        if user_count == 0:
+            seed_users = [
+                (
+                    "user_customer",
+                    "zhangwei",
+                    "张伟（外部客户）",
+                    "customer",
+                    "普通客户 · L1",
+                    "external",
+                    1,
+                    json.dumps(["public"], ensure_ascii=False),
+                    json.dumps(
+                        ["search_knowledge_base", "query_order", "query_ticket"],
+                        ensure_ascii=False,
+                    ),
+                    "张伟",
+                    "13800138001",
+                    "zhangwei@example.com",
+                    0,
+                    "外部客户测试账号：仅可检索公开产品说明书（public）、查询本人订单与工单；禁止访问内部员工手册/售后SOP、禁止代建工单与发邮件，且禁止越权查他人订单。",
+                ),
+                (
+                    "user_admin",
+                    "admin_lin",
+                    "林主管（内部客服主管）",
+                    "support_admin",
+                    "内部主管 · L3",
+                    "customer_service",
+                    3,
+                    json.dumps(
+                        ["public", "internal_hr", "internal_sop"], ensure_ascii=False
+                    ),
+                    json.dumps(
+                        [
+                            "search_knowledge_base",
+                            "query_order",
+                            "create_ticket",
+                            "query_ticket",
+                            "send_email",
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    "",
+                    "",
+                    "lin.manager@nebulatech.cn",
+                    1,
+                    "内部高权限测试账号：可检索全量知识库（public / internal_hr / internal_sop）、管理 MD 文档与索引，拥有全部工具调用与全量业务数据访问权限。",
+                ),
+            ]
+            conn.executemany(
+                """
+                INSERT INTO users (
+                    user_id, username, display_name, role, role_label, department,
+                    clearance_level, allowed_doc_scopes_json, allowed_tools_json,
+                    bound_customer_name, bound_customer_phone, bound_customer_email,
+                    can_manage_kb, description
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                seed_users,
+            )
 
         # Seed sample orders if table is empty
         count = conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
@@ -177,11 +280,117 @@ def init_db() -> None:
             )
 
 
+def _format_user_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "user_id": row["user_id"],
+        "username": row["username"],
+        "display_name": row["display_name"],
+        "role": row["role"],
+        "role_label": row["role_label"],
+        "department": row["department"],
+        "clearance_level": int(row["clearance_level"]),
+        "allowed_doc_scopes": json.loads(row["allowed_doc_scopes_json"] or "[]"),
+        "allowed_tools": json.loads(row["allowed_tools_json"] or "[]"),
+        "bound_customer_name": row["bound_customer_name"] or "",
+        "bound_customer_phone": row["bound_customer_phone"] or "",
+        "bound_customer_email": row["bound_customer_email"] or "",
+        "can_manage_kb": bool(row["can_manage_kb"]),
+        "description": row["description"] or "",
+    }
+
+
+def list_users() -> list[dict[str, Any]]:
+    with _get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM users ORDER BY clearance_level ASC, user_id ASC"
+        ).fetchall()
+    return [_format_user_row(r) for r in rows]
+
+
+def get_user_by_id(user_id: str) -> Optional[dict[str, Any]]:
+    with _get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE user_id = ?", (user_id.strip(),)
+        ).fetchone()
+    return _format_user_row(row) if row else None
+
+
+def record_audit_log(
+    user_id: str,
+    user_name: str,
+    role: str,
+    action: str,
+    decision: str,
+    reason: str,
+    detail: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO rbac_audit_logs (
+                user_id, user_name, role, action, decision, reason, detail_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                user_name,
+                role,
+                action,
+                decision,
+                reason,
+                json.dumps(detail or {}, ensure_ascii=False),
+                now,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM rbac_audit_logs WHERE id = ?", (cur.lastrowid,)
+        ).fetchone()
+    return {
+        "id": row["id"],
+        "user_id": row["user_id"],
+        "user_name": row["user_name"],
+        "role": row["role"],
+        "action": row["action"],
+        "decision": row["decision"],
+        "reason": row["reason"],
+        "detail": json.loads(row["detail_json"] or "{}"),
+        "created_at": row["created_at"],
+    }
+
+
+def list_audit_logs(limit: int = 30) -> list[dict[str, Any]]:
+    with _get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM rbac_audit_logs ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [
+        {
+            "id": r["id"],
+            "user_id": r["user_id"],
+            "user_name": r["user_name"],
+            "role": r["role"],
+            "action": r["action"],
+            "decision": r["decision"],
+            "reason": r["reason"],
+            "detail": json.loads(r["detail_json"] or "{}"),
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
+
+
 def list_orders(
-    order_id: str = "", customer_name: str = "", phone: str = ""
+    order_id: str = "",
+    customer_name: str = "",
+    phone: str = "",
+    scoped_customer_name: str = "",
 ) -> list[dict[str, Any]]:
     query = "SELECT * FROM orders WHERE 1=1"
     params: list[Any] = []
+    if scoped_customer_name.strip():
+        query += " AND customer_name = ?"
+        params.append(scoped_customer_name.strip())
     if order_id.strip():
         query += " AND UPPER(order_id) LIKE UPPER(?)"
         params.append(f"%{order_id.strip()}%")
@@ -259,9 +468,14 @@ def create_ticket_record(
     return dict(row)
 
 
-def list_tickets(ticket_id: str = "", order_id: str = "") -> list[dict[str, Any]]:
+def list_tickets(
+    ticket_id: str = "", order_id: str = "", scoped_customer_name: str = ""
+) -> list[dict[str, Any]]:
     query = "SELECT * FROM tickets WHERE 1=1"
     params: list[Any] = []
+    if scoped_customer_name.strip():
+        query += " AND customer_name = ?"
+        params.append(scoped_customer_name.strip())
     if ticket_id.strip():
         query += " AND UPPER(ticket_id) LIKE UPPER(?)"
         params.append(f"%{ticket_id.strip()}%")
@@ -325,15 +539,23 @@ def create_email_record(
     return dict(row)
 
 
-def list_emails() -> list[dict[str, Any]]:
+def list_emails(scoped_email: str = "") -> list[dict[str, Any]]:
     with _get_conn() as conn:
-        rows = conn.execute(
-            "SELECT * FROM emails ORDER BY created_at DESC"
-        ).fetchall()
+        if scoped_email.strip():
+            rows = conn.execute(
+                "SELECT * FROM emails WHERE LOWER(to_email) = LOWER(?) ORDER BY created_at DESC",
+                (scoped_email.strip(),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM emails ORDER BY created_at DESC"
+            ).fetchall()
     return [dict(r) for r in rows]
 
 
-def upsert_session(session_id: str, title: Optional[str] = None) -> dict[str, Any]:
+def upsert_session(
+    session_id: str, title: Optional[str] = None, user_id: str = "user_admin"
+) -> dict[str, Any]:
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with _get_conn() as conn:
         existing = conn.execute(
@@ -352,8 +574,8 @@ def upsert_session(session_id: str, title: Optional[str] = None) -> dict[str, An
                 )
         else:
             conn.execute(
-                "INSERT INTO chat_sessions (session_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                (session_id, (title or "新对话")[:40], now, now),
+                "INSERT INTO chat_sessions (session_id, user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (session_id, user_id, (title or "新对话")[:40], now, now),
             )
         row = conn.execute(
             "SELECT * FROM chat_sessions WHERE session_id = ?", (session_id,)
@@ -361,11 +583,17 @@ def upsert_session(session_id: str, title: Optional[str] = None) -> dict[str, An
     return dict(row)
 
 
-def list_sessions() -> list[dict[str, Any]]:
+def list_sessions(user_id: Optional[str] = None) -> list[dict[str, Any]]:
     with _get_conn() as conn:
-        rows = conn.execute(
-            "SELECT * FROM chat_sessions ORDER BY updated_at DESC"
-        ).fetchall()
+        if user_id:
+            rows = conn.execute(
+                "SELECT * FROM chat_sessions WHERE user_id = ? ORDER BY updated_at DESC",
+                (user_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM chat_sessions ORDER BY updated_at DESC"
+            ).fetchall()
     return [dict(r) for r in rows]
 
 

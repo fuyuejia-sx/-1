@@ -15,6 +15,8 @@ import {
   ChevronRight,
   FileText,
   Sparkles,
+  ShieldAlert,
+  ShieldCheck,
 } from 'lucide-react';
 
 const TOOL_META = {
@@ -45,8 +47,17 @@ const TOOL_META = {
   },
 };
 
+const SCOPE_BADGE = {
+  public: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  internal_hr: 'bg-purple-50 text-purple-700 border-purple-200',
+  internal_sop: 'bg-amber-50 text-amber-700 border-amber-200',
+};
+
 function ToolCallCard({ tool }) {
-  const [open, setOpen] = useState(false);
+  const isDenied = tool.status === 'denied' || tool.rbac_denied || tool.output?.rbac_denied;
+  const isRbacFiltered = tool.rbac_filtered || tool.output?.rbac_filtered;
+  const [open, setOpen] = useState(Boolean(isDenied));
+
   const meta = TOOL_META[tool.name] || {
     label: tool.name,
     icon: Wrench,
@@ -56,17 +67,37 @@ function ToolCallCard({ tool }) {
   const isRunning = tool.status === 'running';
 
   return (
-    <div className="rounded-lg border border-slate-200 bg-slate-50/80 text-xs overflow-hidden">
+    <div
+      className={`rounded-lg border text-xs overflow-hidden ${
+        isDenied
+          ? 'border-red-300 bg-red-50/70'
+          : 'border-slate-200 bg-slate-50/80'
+      }`}
+    >
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="w-full flex items-center justify-between gap-2 px-3 py-2 hover:bg-slate-100/80 transition-colors text-left"
+        className={`w-full flex items-center justify-between gap-2 px-3 py-2 transition-colors text-left ${
+          isDenied ? 'hover:bg-red-100/60' : 'hover:bg-slate-100/80'
+        }`}
       >
-        <div className="flex items-center gap-2 min-w-0">
-          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border font-medium ${meta.color}`}>
+        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+          <span
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border font-medium ${
+              isDenied
+                ? 'text-red-700 bg-red-100 border-red-300'
+                : meta.color
+            }`}
+          >
             <Icon className="w-3.5 h-3.5 shrink-0" />
             <span>{meta.label}</span>
           </span>
+          {isRbacFiltered && !isDenied && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-semibold">
+              <ShieldCheck className="w-3 h-3" />
+              RBAC 元数据已过滤
+            </span>
+          )}
           {tool.args && Object.keys(tool.args).length > 0 && (
             <span className="text-slate-500 truncate">
               {Object.entries(tool.args)
@@ -80,7 +111,12 @@ function ToolCallCard({ tool }) {
           {isRunning ? (
             <span className="inline-flex items-center gap-1 text-indigo-600 font-medium">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              执行中
+              权限校验 & 执行中
+            </span>
+          ) : isDenied ? (
+            <span className="inline-flex items-center gap-1 text-red-700 font-semibold">
+              <ShieldAlert className="w-3.5 h-3.5" />
+              RBAC 拦截 (403)
             </span>
           ) : (
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
@@ -94,7 +130,13 @@ function ToolCallCard({ tool }) {
       </button>
 
       {open && (
-        <div className="px-3 pb-2.5 pt-1 border-t border-slate-200/80 space-y-2 bg-white">
+        <div className="px-3 pb-2.5 pt-1.5 border-t border-slate-200/80 space-y-2 bg-white">
+          {isDenied && tool.output?.error && (
+            <div className="p-2 rounded-md bg-red-50 border border-red-200 text-red-700 text-[11px] leading-relaxed flex items-start gap-1.5">
+              <ShieldAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>{tool.output.error}</span>
+            </div>
+          )}
           <div>
             <div className="text-[11px] font-semibold text-slate-500 mb-1">输入参数</div>
             <pre className="text-[11px] bg-slate-900 text-slate-100 p-2 rounded overflow-x-auto max-h-40">
@@ -104,7 +146,11 @@ function ToolCallCard({ tool }) {
           {tool.output !== null && tool.output !== undefined && (
             <div>
               <div className="text-[11px] font-semibold text-slate-500 mb-1">返回结果</div>
-              <pre className="text-[11px] bg-slate-900 text-emerald-200 p-2 rounded overflow-x-auto max-h-56">
+              <pre
+                className={`text-[11px] bg-slate-900 p-2 rounded overflow-x-auto max-h-56 ${
+                  isDenied ? 'text-red-300' : 'text-emerald-200'
+                }`}
+              >
                 {typeof tool.output === 'string'
                   ? tool.output
                   : JSON.stringify(tool.output, null, 2)}
@@ -125,7 +171,7 @@ function SourcesBar({ sources }) {
     <div className="mt-3 pt-2.5 border-t border-slate-100">
       <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500 mb-1.5">
         <FileText className="w-3.5 h-3.5 text-indigo-500" />
-        <span>知识库引用溯源（Chroma RAG）</span>
+        <span>知识库引用溯源（已通过 Chroma RBAC 权限元数据过滤）</span>
       </div>
       <div className="flex flex-wrap gap-1.5">
         {sources.map((src, idx) => (
@@ -140,9 +186,20 @@ function SourcesBar({ sources }) {
             }`}
           >
             <span className="font-medium">{src.source}</span>
+            {src.access_scope && (
+              <span
+                className={`px-1.5 py-0 rounded text-[10px] border ${
+                  expandedIdx === idx
+                    ? 'bg-indigo-500 text-white border-indigo-400'
+                    : SCOPE_BADGE[src.access_scope] || 'bg-slate-100 text-slate-600 border-slate-200'
+                }`}
+              >
+                {src.access_scope}
+              </span>
+            )}
             {src.section && (
               <span className={expandedIdx === idx ? 'text-indigo-100' : 'text-indigo-500'}>
-                · {src.section.slice(0, 22)}
+                · {src.section.slice(0, 20)}
               </span>
             )}
           </button>
@@ -154,7 +211,10 @@ function SourcesBar({ sources }) {
             <span className="font-semibold text-slate-700">
               {sources[expandedIdx].title} — {sources[expandedIdx].section}
             </span>
-            <span>相关度: {(Number(sources[expandedIdx].score || 0) * 100).toFixed(1)}%</span>
+            <span>
+              权限域: {sources[expandedIdx].access_scope || 'public'} · 相关度:{' '}
+              {(Number(sources[expandedIdx].score || 0) * 100).toFixed(1)}%
+            </span>
           </div>
           {sources[expandedIdx].snippet}
         </div>
@@ -190,7 +250,7 @@ export default function ChatMessage({ message }) {
           <div className="mb-3 space-y-1.5">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500">
               <Sparkles className="w-3.5 h-3.5 text-violet-500" />
-              <span>LangGraph Agent 工具调用链（{message.tool_calls.length} 步）</span>
+              <span>LangGraph Agent + RBAC 权限守卫执行链（{message.tool_calls.length} 步）</span>
             </div>
             {message.tool_calls.map((tc, i) => (
               <ToolCallCard key={tc.id || i} tool={tc} />
@@ -209,7 +269,7 @@ export default function ChatMessage({ message }) {
           message.isStreaming && (
             <div className="flex items-center gap-2 text-sm text-slate-500 py-1">
               <Loader2 className="w-4 h-4 animate-spin text-indigo-500" />
-              <span>Agent 正在思考并调用工具…</span>
+              <span>Agent 正在进行 RBAC 权限校验并思考…</span>
             </div>
           )
         )}

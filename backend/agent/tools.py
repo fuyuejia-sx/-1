@@ -7,28 +7,62 @@ from typing import Any
 
 from langchain_core.tools import tool
 
-from agent import rag, store
+from agent import rag, rbac, store
 from config import SMTP_FROM, SMTP_HOST, SMTP_PASS, SMTP_PORT, SMTP_USER
 
 
 @tool
 def search_knowledge_base(query: str) -> str:
-    """检索企业私有知识库（Chroma 向量数据库）。
-    适用场景：查询《员工手册》（考勤、请假、年假、报销、福利、保密制度）、
-    《产品说明书》（SmartHub Pro、CloudEdge X1、EnviroSense Mini 的参数、安装、指示灯故障排查、保修条款）、
-    《售后 SOP》（7天无理由退货、15天换新、保修维修费用、工单 P0-P3 分级 SLA、寄回地址、客诉升级与补偿规范）。
+    """检索企业私有知识库（Chroma 向量数据库，自动按当前登录用户 RBAC 权限元数据前置过滤）。
+    适用场景：查询《员工手册》（仅内部权限）、《产品说明书》（公开文档）、《售后 SOP》（仅内部权限）。
     参数 query 应为清晰简洁的中文检索词或问句。
     """
-    hits = rag.retrieve(query, k=4)
-    if not hits:
+    user = rbac.get_current_user()
+    result = rag.retrieve(query, k=4, user=user)
+    hits = result["hits"]
+    restricted_filtered = result["restricted_hit_filtered"]
+
+    if restricted_filtered and (not hits or hits[0]["score"] < 0.45):
         return json.dumps(
-            {"found": False, "message": "知识库中未检索到相关内容。", "sources": []},
+            {
+                "found": False,
+                "rbac_filtered": True,
+                "allowed_doc_scopes": user["allowed_doc_scopes"],
+                "clearance_level": user["clearance_level"],
+                "message": (
+                    f"RBAC 检索过滤提示：当前账号「{user['display_name']}」（安全等级 L{user['clearance_level']}，"
+                    f"文档权限域：{user['allowed_doc_scopes']}）无权访问相关的企业内部机密文档"
+                    "（如《员工手册》《内部售后 SOP》），未授权文档已在 Chroma 向量检索阶段被前置过滤。"
+                ),
+                "sources": [],
+            },
             ensure_ascii=False,
         )
+
+    if not hits:
+        return json.dumps(
+            {
+                "found": False,
+                "rbac_filtered": restricted_filtered,
+                "allowed_doc_scopes": user["allowed_doc_scopes"],
+                "message": "在当前账号有权访问的知识库范围内未检索到相关内容。",
+                "sources": [],
+            },
+            ensure_ascii=False,
+        )
+
     return json.dumps(
         {
             "found": True,
             "query": query,
+            "rbac_filtered": restricted_filtered,
+            "allowed_doc_scopes": user["allowed_doc_scopes"],
+            "clearance_level": user["clearance_level"],
+            "note": (
+                "提示：存在更高密级的内部文档与该问题相关，已按当前账号 RBAC 权限在检索层过滤屏蔽。"
+                if restricted_filtered
+                else ""
+            ),
             "sources": hits,
         },
         ensure_ascii=False,
@@ -40,16 +74,24 @@ def query_order(
     order_id: str = "", customer_name: str = "", phone: str = ""
 ) -> str:
     """查订单 API：根据订单号、客户姓名或手机号查询订单状态、物流单号、签收时间与售后资格。
-    至少提供 order_id、customer_name、phone 中的一项；若三项全空，将返回最近订单列表。
+    普通客户角色仅可查询本人名下订单，内部主管可查询全量订单。
     """
+    user = rbac.get_current_user()
+    scoped_name = user.get("bound_customer_name", "")
+
     orders = store.list_orders(
-        order_id=order_id, customer_name=customer_name, phone=phone
+        order_id=order_id,
+        customer_name=customer_name,
+        phone=phone,
+        scoped_customer_name=scoped_name,
     )
     if not orders:
         return json.dumps(
             {
                 "found": False,
-                "message": "未查询到匹配的订单，请核对订单号、客户姓名或手机号。",
+                "message": (
+                    f"在当前账号（{user['display_name']}）权限范围内未查询到匹配订单。"
+                ),
                 "orders": [],
             },
             ensure_ascii=False,
@@ -72,7 +114,12 @@ def query_order(
         enriched.append(item)
 
     return json.dumps(
-        {"found": True, "count": len(enriched), "orders": enriched},
+        {
+            "found": True,
+            "count": len(enriched),
+            "rbac_scope": f"仅本人({scoped_name})" if scoped_name else "全量订单",
+            "orders": enriched,
+        },
         ensure_ascii=False,
     )
 
@@ -87,15 +134,24 @@ def create_ticket(
     customer_name: str = "",
     customer_email: str = "",
 ) -> str:
-    """提交工单工具：在售后工单系统中创建正式工单并返回工单号与 SLA 时效。
+    """提交工单工具（仅内部客服主管角色可调用）：在售后工单系统中创建正式工单并返回工单号与 SLA 时效。
     priority 取值规范（请严格遵循售后 SOP）：
     - P0：企业生产环境宕机、批量设备离线（>=10台）、重大客诉（15分钟响应）
     - P1：15天内新品硬件故障换新、物流破损/丢件、客户要求投诉升级（1小时响应）
     - P2：7天无理由退货、单台设备保内返修、一般排查（4小时响应）
     - P3：电子发票重开/修改抬头、常规咨询与建议（24小时响应）
-    category 示例：退货退款、质量换新、保内维修、技术支持、客诉升级、发票服务。
     """
-    # Auto-enrich missing customer info from order if order_id is given
+    user = rbac.get_current_user()
+    if "create_ticket" not in user.get("allowed_tools", []):
+        return json.dumps(
+            {
+                "rbac_denied": True,
+                "code": 403,
+                "error": f"当前账号「{user['display_name']}」无权调用 create_ticket。",
+            },
+            ensure_ascii=False,
+        )
+
     if order_id:
         order = store.get_order_by_id(order_id)
         if order:
@@ -122,10 +178,21 @@ def create_ticket(
 @tool
 def query_ticket(ticket_id: str = "", order_id: str = "") -> str:
     """查询售后工单进度：根据工单号（如 TK-202611-0001）或订单号查询已有工单状态。"""
-    tickets = store.list_tickets(ticket_id=ticket_id, order_id=order_id)
+    user = rbac.get_current_user()
+    scoped_name = user.get("bound_customer_name", "")
+
+    tickets = store.list_tickets(
+        ticket_id=ticket_id,
+        order_id=order_id,
+        scoped_customer_name=scoped_name,
+    )
     if not tickets:
         return json.dumps(
-            {"found": False, "message": "未查询到相关工单记录。", "tickets": []},
+            {
+                "found": False,
+                "message": "在当前账号权限范围内未查询到相关工单记录。",
+                "tickets": [],
+            },
             ensure_ascii=False,
         )
     return json.dumps(
@@ -142,10 +209,20 @@ def send_email(
     related_order_id: str = "",
     related_ticket_id: str = "",
 ) -> str:
-    """发邮件工具：向客户或内部团队发送正式通知邮件（如退换货指引、工单受理回执、升级确认函）。
+    """发邮件工具（仅内部客服主管角色可调用）：向客户或内部团队发送正式通知邮件。
     请遵循售后 SOP 规范：主题建议包含 `[星云售后]` 前缀以及订单号或工单号。
-    若后端配置了 SMTP 参数将通过真实邮件服务器发送；否则将安全投递至本地发件箱并在前端面板实时展示。
     """
+    user = rbac.get_current_user()
+    if "send_email" not in user.get("allowed_tools", []):
+        return json.dumps(
+            {
+                "rbac_denied": True,
+                "code": 403,
+                "error": f"当前账号「{user['display_name']}」无权调用 send_email。",
+            },
+            ensure_ascii=False,
+        )
+
     delivery_mode = "local_outbox"
     status = "已发送（本地发件箱）"
 
@@ -186,3 +263,5 @@ ALL_TOOLS = [
     query_ticket,
     send_email,
 ]
+
+TOOLS_BY_NAME = {t.name: t for t in ALL_TOOLS}

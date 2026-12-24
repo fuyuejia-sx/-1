@@ -1,9 +1,29 @@
 const API_BASE = '/api';
+const STORAGE_KEY = 'nebula_agent_rbac_user_id';
+
+let activeUserId =
+  (typeof window !== 'undefined' && window.localStorage.getItem(STORAGE_KEY)) ||
+  'user_admin';
+
+export function getActiveUserId() {
+  return activeUserId;
+}
+
+export function setActiveUserId(userId) {
+  activeUserId = userId;
+  if (typeof window !== 'undefined') {
+    window.localStorage.setItem(STORAGE_KEY, userId);
+  }
+}
 
 async function request(path, options = {}) {
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-User-Id': activeUserId,
+      ...(options.headers || {}),
+    },
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -14,6 +34,8 @@ async function request(path, options = {}) {
 
 export const api = {
   health: () => request('/health'),
+  listAuthUsers: () => request('/auth/users'),
+  listAuditLogs: (limit = 30) => request(`/audit/logs?limit=${limit}`),
 
   listSessions: () => request('/sessions'),
   createSession: (title = '新对话') =>
@@ -46,8 +68,15 @@ export const api = {
 export async function streamChat({ sessionId, message, onEvent, signal }) {
   const res = await fetch(`${API_BASE}/chat/stream`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session_id: sessionId, message }),
+    headers: {
+      'Content-Type': 'application/json',
+      'X-User-Id': activeUserId,
+    },
+    body: JSON.stringify({
+      session_id: sessionId,
+      message,
+      user_id: activeUserId,
+    }),
     signal,
   });
 

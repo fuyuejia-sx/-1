@@ -1,3 +1,10 @@
+---
+access_scope: internal_hr
+min_clearance: 2
+allowed_roles: support_admin
+doc_label: 内部机密 · HR 制度
+---
+
 # 星云智能科技有限公司 员工手册（2026修订版）
 
 > 适用范围：星云智能科技有限公司（NebulaTech）全体正式员工、试用期员工及实习生。  

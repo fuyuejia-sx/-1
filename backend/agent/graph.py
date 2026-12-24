@@ -13,30 +13,30 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 
-from agent import store
-from agent.tools import ALL_TOOLS
+from agent import rbac, store
+from agent.tools import ALL_TOOLS, TOOLS_BY_NAME
 from config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
 
-SYSTEM_PROMPT = """你是「星云智能科技有限公司（NebulaTech）」的**企业制度与智能客服 AI 助手**，基于 LangGraph + Chroma 私有知识库构建。
+BASE_SYSTEM_PROMPT = """你是「星云智能科技有限公司（NebulaTech）」的**企业制度与智能客服 AI 助手**，基于 LangGraph + Chroma 私有知识库与 RBAC 权限隔离引擎构建。
 
 ### 你的核心职责
-1. **企业制度咨询**：准确解答员工关于考勤、弹性工时、WFH、年假/病假/婚育假、差旅住宿与餐补报销、福利补贴、信息安全规范的问题。
-2. **产品技术支持**：解答 SmartHub Pro (SH-P200)、CloudEdge X1 (CE-X100)、EnviroSense Mini (ES-M10) 的规格参数、安装配网、指示灯故障排查与保修政策。
-3. **售后全流程闭环**：遵循《售后 SOP》，主动调用扩展工具完成：
-   - **查订单 API**（`query_order`）：核对订单状态、产品型号、签收天数与退换货/质保资格；
-   - **提交工单**（`create_ticket`）：按照 P0/P1/P2/P3 优先级规范创建工单并告知工单号与 SLA；
-   - **查工单进度**（`query_ticket`）：查询已有工单状态；
-   - **发邮件**（`send_email`）：按规范发送退换货指引、工单受理确认函或客诉升级邮件。
+1. **企业制度咨询**：解答员工考勤、请假、报销、福利、信息安全规范（仅限拥有 `internal_hr` 权限的内部账号）。
+2. **产品技术支持**：解答 SmartHub Pro (SH-P200)、CloudEdge X1 (CE-X100)、EnviroSense Mini (ES-M10) 的参数、安装、故障排查与保修政策（公开文档 `public`）。
+3. **售后全流程闭环**：遵循《售后 SOP》，调用工具完成查订单（`query_order`）、建工单（`create_ticket`）、查工单（`query_ticket`）、发邮件（`send_email`）。
 
-### 工作原则（务必遵守）
-- **先查证再回答**：涉及公司制度、产品参数、故障排查、退换货与 SLA 政策时，**必须先调用 `search_knowledge_base`** 检索私有知识库，严禁凭空编造数字或条款。
-- **多工具协同**：当客户反馈设备故障并要求退换货/维修/发邮件时，按 SOP 依次完成：查订单 → 查知识库（排查方案与政策）→ 判定资格 → 提交对应优先级工单 → 如需发送邮件则直接调用 `send_email`（包含订单号、工单号、寄回地址与 SLA）。
-- **表达清晰专业**：使用结构化 Markdown（标题、要点、表格）回复，引用依据时注明来源文档名称（如《员工手册》《产品说明书》《售后 SOP》）。
+### 工作与安全原则（务必遵守）
+- **先查证再回答**：涉及制度、产品参数、故障排查、退换货与 SLA 时，必须先调用 `search_knowledge_base` 检索知识库（Chroma 会自动按用户权限元数据前置过滤）。
+- **严格服从 RBAC 拦截结果**：
+  - 每次工具调用都会经过后端 LangGraph `rbac_guard` 权限节点进行强校验（垂直角色权限 + 水平数据归属校验）。
+  - 如果工具返回 `rbac_denied: true` 或 `rbac_filtered: true`，**绝不可编造或猜测未授权内容**，请明确、礼貌地告知用户「由于当前账号的 RBAC 权限限制，该操作/文档已被系统拦截」，并说明原因与建议（如联系内部客服主管处理或切换至高权限账号体验）。
+- **表达清晰专业**：使用结构化 Markdown 回复，引用依据时注明来源文档名称与权限标签。
 """
 
 
 class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
+    user_id: str
+    rbac_decision: str
 
 
 def _build_llm() -> ChatOpenAI:
@@ -50,22 +50,120 @@ def _build_llm() -> ChatOpenAI:
     )
 
 
+def _format_user_context_prompt(user: dict[str, Any]) -> str:
+    return (
+        f"{BASE_SYSTEM_PROMPT}\n"
+        f"### 当前会话身份（来自服务端 SQLite RBAC 认证，不可伪造）\n"
+        f"- 账号：{user['display_name']} (`{user['user_id']}`)\n"
+        f"- 角色：`{user['role']}`（{user['role_label']}，安全等级 L{user['clearance_level']}）\n"
+        f"- 允许检索的文档权限域：`{', '.join(user['allowed_doc_scopes'])}`\n"
+        f"- 允许调用的工具白名单：`{', '.join(user['allowed_tools'])}`\n"
+        f"- 客户数据隔离范围：{'仅本人（' + user['bound_customer_name'] + '）' if user.get('bound_customer_name') else '全量企业数据'}\n"
+        f"注意：当用户提出需要调用工具的请求时，可正常发起工具调用，后端 `rbac_guard` 节点将负责执行确定性的权限过滤与拦截。"
+    )
+
+
 def _create_graph():
     llm_with_tools = _build_llm().bind_tools(ALL_TOOLS)
 
     def agent_node(state: AgentState) -> dict[str, Any]:
-        messages = [SystemMessage(content=SYSTEM_PROMPT), *state["messages"]]
+        user = rbac.resolve_user(state.get("user_id"))
+        sys_prompt = _format_user_context_prompt(user)
+        messages = [SystemMessage(content=sys_prompt), *state["messages"]]
         response = llm_with_tools.invoke(messages)
-        return {"messages": [response]}
+        return {"messages": [response], "rbac_decision": "pending"}
+
+    def rbac_guard_node(state: AgentState) -> dict[str, Any]:
+        """Deterministic RBAC security gate between `agent` and `tools`.
+
+        Every tool call emitted by the LLM is checked against the authoritative SQLite
+        user permissions BEFORE ToolNode is allowed to execute:
+        - If ALL tool calls pass -> route to `tools` (ToolNode).
+        - If ANY tool call is denied -> block unauthorized calls with 403 ToolMessage
+          (executing only allowed calls if mixed) and route back to `agent`.
+        """
+        user = rbac.resolve_user(state.get("user_id"))
+        last_msg = state["messages"][-1]
+        tool_calls = getattr(last_msg, "tool_calls", None) or []
+
+        checks: list[tuple[dict[str, Any], bool, str]] = []
+        any_denied = False
+        for tc in tool_calls:
+            allowed, reason = rbac.check_tool_permission(
+                user, tc.get("name", ""), tc.get("args") or {}
+            )
+            checks.append((tc, allowed, reason))
+            if not allowed:
+                any_denied = True
+
+        if not any_denied:
+            return {"rbac_decision": "allow"}
+
+        # At least one tool call was blocked -> never enter ToolNode for unauthorized calls
+        guard_messages: list[ToolMessage] = []
+        for tc, allowed, reason in checks:
+            call_id = tc.get("id") or ""
+            t_name = tc.get("name", "")
+            if not allowed:
+                payload = {
+                    "rbac_denied": True,
+                    "code": 403,
+                    "tool": t_name,
+                    "user": user["display_name"],
+                    "role": user["role"],
+                    "error": reason,
+                }
+                guard_messages.append(
+                    ToolMessage(
+                        content=json.dumps(payload, ensure_ascii=False),
+                        tool_call_id=call_id,
+                        name=t_name,
+                    )
+                )
+            else:
+                tool_fn = TOOLS_BY_NAME.get(t_name)
+                if tool_fn is not None:
+                    out = tool_fn.invoke(tc.get("args") or {})
+                    out_str = (
+                        out
+                        if isinstance(out, str)
+                        else json.dumps(out, ensure_ascii=False)
+                    )
+                else:
+                    out_str = json.dumps(
+                        {"error": f"未知工具 {t_name}"}, ensure_ascii=False
+                    )
+                guard_messages.append(
+                    ToolMessage(
+                        content=out_str,
+                        tool_call_id=call_id,
+                        name=t_name,
+                    )
+                )
+
+        return {"messages": guard_messages, "rbac_decision": "block"}
+
+    def rbac_route(state: AgentState) -> str:
+        return "tools" if state.get("rbac_decision") == "allow" else "agent"
 
     tool_node = ToolNode(ALL_TOOLS)
 
     builder = StateGraph(AgentState)
     builder.add_node("agent", agent_node)
+    builder.add_node("rbac_guard", rbac_guard_node)
     builder.add_node("tools", tool_node)
 
     builder.add_edge(START, "agent")
-    builder.add_conditional_edges("agent", tools_condition)
+    builder.add_conditional_edges(
+        "agent",
+        tools_condition,
+        {"tools": "rbac_guard", END: END},
+    )
+    builder.add_conditional_edges(
+        "rbac_guard",
+        rbac_route,
+        {"tools": "tools", "agent": "agent"},
+    )
     builder.add_edge("tools", "agent")
 
     return builder.compile()
@@ -81,7 +179,9 @@ def get_graph():
     return _compiled_graph
 
 
-def _load_history_as_messages(session_id: str, max_turns: int = 12) -> list[BaseMessage]:
+def _load_history_as_messages(
+    session_id: str, max_turns: int = 12
+) -> list[BaseMessage]:
     rows = store.get_session_messages(session_id)
     recent = rows[-(max_turns * 2) :]
     msgs: list[BaseMessage] = []
@@ -104,6 +204,9 @@ def _extract_rag_sources(tool_name: str, tool_output: str) -> list[dict[str, Any
                 "source": s.get("source", ""),
                 "title": s.get("title", ""),
                 "section": s.get("section", ""),
+                "access_scope": s.get("access_scope", "public"),
+                "min_clearance": s.get("min_clearance", 1),
+                "doc_label": s.get("doc_label", "公开文档"),
                 "score": s.get("score", 0),
                 "snippet": s.get("content", "")[:260],
             }
@@ -113,7 +216,7 @@ def _extract_rag_sources(tool_name: str, tool_output: str) -> list[dict[str, Any
         return []
 
 
-def _summarize_tool_output(tool_name: str, raw_output: str) -> Any:
+def _summarize_tool_output(raw_output: str) -> Any:
     try:
         return json.loads(raw_output)
     except Exception:
@@ -121,13 +224,20 @@ def _summarize_tool_output(tool_name: str, raw_output: str) -> Any:
 
 
 def stream_agent_chat(
-    session_id: str, user_message: str
+    session_id: str,
+    user_message: str,
+    user_id: str = rbac.DEFAULT_USER_ID,
 ) -> Generator[dict[str, Any], None, None]:
-    """Run LangGraph agent and yield structured events for SSE streaming."""
+    """Run LangGraph agent under verified SQLite RBAC context and yield SSE events."""
+    user = rbac.resolve_user(user_id)
+    ctx_token = rbac.set_current_user(user)
+
     existing_msgs = store.get_session_messages(session_id)
     is_first = len(existing_msgs) == 0
     store.upsert_session(
-        session_id, title=user_message[:28] if is_first else None
+        session_id,
+        title=user_message[:28] if is_first else None,
+        user_id=user["user_id"],
     )
 
     history = _load_history_as_messages(session_id)
@@ -145,14 +255,17 @@ def stream_agent_chat(
 
     try:
         for mode, chunk in graph.stream(
-            {"messages": input_messages},
+            {
+                "messages": input_messages,
+                "user_id": user["user_id"],
+                "rbac_decision": "pending",
+            },
             stream_mode=["messages", "updates"],
         ):
             if mode == "messages":
                 msg_chunk, metadata = chunk
                 node_name = metadata.get("langgraph_node", "")
                 if node_name == "agent" and isinstance(msg_chunk, AIMessage):
-                    # Stream normal assistant content tokens
                     text = msg_chunk.content
                     if isinstance(text, str) and text:
                         if needs_paragraph_break and collected_text_parts:
@@ -175,43 +288,61 @@ def stream_agent_chat(
                                     "name": tc.get("name", ""),
                                     "args": tc.get("args", {}),
                                     "status": "running",
+                                    "rbac_denied": False,
                                     "output": None,
                                 }
                                 tool_index_by_id[call_id] = len(tool_calls_log)
                                 tool_calls_log.append(record)
                                 yield {"type": "tool_start", "tool": record}
 
-                if "tools" in chunk:
-                    tool_msgs = chunk["tools"].get("messages", [])
-                    for tm in tool_msgs:
-                        if isinstance(tm, ToolMessage):
-                            call_id = tm.tool_call_id
-                            t_name = tm.name or ""
-                            raw_out = (
-                                tm.content
-                                if isinstance(tm.content, str)
-                                else json.dumps(tm.content, ensure_ascii=False)
-                            )
-                            parsed_out = _summarize_tool_output(t_name, raw_out)
-                            if call_id in tool_index_by_id:
-                                idx = tool_index_by_id[call_id]
-                                tool_calls_log[idx]["status"] = "completed"
-                                tool_calls_log[idx]["output"] = parsed_out
-                                yield {
-                                    "type": "tool_end",
-                                    "tool": tool_calls_log[idx],
-                                }
+                # Collect ToolMessages emitted by either `tools` (allowed) or `rbac_guard` (blocked)
+                for node_key in ("rbac_guard", "tools"):
+                    if node_key in chunk:
+                        tool_msgs = chunk[node_key].get("messages", [])
+                        for tm in tool_msgs:
+                            if isinstance(tm, ToolMessage):
+                                call_id = tm.tool_call_id
+                                t_name = tm.name or ""
+                                raw_out = (
+                                    tm.content
+                                    if isinstance(tm.content, str)
+                                    else json.dumps(tm.content, ensure_ascii=False)
+                                )
+                                parsed_out = _summarize_tool_output(raw_out)
+                                is_denied = isinstance(parsed_out, dict) and bool(
+                                    parsed_out.get("rbac_denied")
+                                )
+                                is_rbac_filtered = isinstance(parsed_out, dict) and bool(
+                                    parsed_out.get("rbac_filtered")
+                                )
+                                if call_id in tool_index_by_id:
+                                    idx = tool_index_by_id[call_id]
+                                    tool_calls_log[idx]["status"] = (
+                                        "denied" if is_denied else "completed"
+                                    )
+                                    tool_calls_log[idx]["rbac_denied"] = is_denied
+                                    tool_calls_log[idx][
+                                        "rbac_filtered"
+                                    ] = is_rbac_filtered
+                                    tool_calls_log[idx]["output"] = parsed_out
+                                    yield {
+                                        "type": "tool_end",
+                                        "tool": tool_calls_log[idx],
+                                    }
 
-                            extracted = _extract_rag_sources(t_name, raw_out)
-                            new_sources = []
-                            for src in extracted:
-                                key = (src["source"], src["section"])
-                                if key not in seen_source_keys:
-                                    seen_source_keys.add(key)
-                                    rag_sources.append(src)
-                                    new_sources.append(src)
-                            if new_sources:
-                                yield {"type": "rag_sources", "sources": rag_sources}
+                                extracted = _extract_rag_sources(t_name, raw_out)
+                                new_sources = []
+                                for src in extracted:
+                                    key = (src["source"], src["section"])
+                                    if key not in seen_source_keys:
+                                        seen_source_keys.add(key)
+                                        rag_sources.append(src)
+                                        new_sources.append(src)
+                                if new_sources:
+                                    yield {
+                                        "type": "rag_sources",
+                                        "sources": rag_sources,
+                                    }
 
         final_answer = "".join(collected_text_parts).strip()
         if not final_answer:
@@ -224,22 +355,33 @@ def stream_agent_chat(
             tool_calls=tool_calls_log,
             sources=rag_sources,
         )
-        store.upsert_session(session_id)
+        store.upsert_session(session_id, user_id=user["user_id"])
 
         yield {
             "type": "done",
             "message": saved_msg,
             "tool_calls": tool_calls_log,
             "sources": rag_sources,
+            "user": {
+                "user_id": user["user_id"],
+                "display_name": user["display_name"],
+                "role": user["role"],
+            },
         }
     except Exception as exc:
         yield {"type": "error", "error": str(exc)}
+    finally:
+        rbac.reset_current_user(ctx_token)
 
 
-def invoke_agent_chat(session_id: str, user_message: str) -> dict[str, Any]:
+def invoke_agent_chat(
+    session_id: str,
+    user_message: str,
+    user_id: str = rbac.DEFAULT_USER_ID,
+) -> dict[str, Any]:
     """Synchronous convenience wrapper around stream_agent_chat."""
     final_payload: dict[str, Any] = {}
-    for ev in stream_agent_chat(session_id, user_message):
+    for ev in stream_agent_chat(session_id, user_message, user_id=user_id):
         if ev["type"] == "done":
             final_payload = ev
         elif ev["type"] == "error":

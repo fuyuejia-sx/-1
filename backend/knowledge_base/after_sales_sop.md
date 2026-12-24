@@ -1,3 +1,10 @@
+---
+access_scope: internal_sop
+min_clearance: 2
+allowed_roles: support_admin
+doc_label: 内部专享 · 售后 SOP
+---
+
 # 星云智能科技有限公司 售后服务标准作业程序（SOP）
 
 > 文档编号：SOP-CS-2026-01  

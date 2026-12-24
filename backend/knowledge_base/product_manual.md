@@ -1,3 +1,10 @@
+---
+access_scope: public
+min_clearance: 1
+allowed_roles: customer, support_admin
+doc_label: 公开文档 · 产品说明书
+---
+
 # 星云智联产品说明书（SmartHub Pro & CloudEdge X1）
 
 > 文档版本：V3.2  
