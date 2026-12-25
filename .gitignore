@@ -14,6 +14,7 @@ __pycache__/
 
 # Local runtime data (auto-generated on startup)
 backend/data/
+backend/eval/chroma_eval_db/
 *.db
 *.sqlite3
 
